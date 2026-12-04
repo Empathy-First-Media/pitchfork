@@ -51,6 +51,7 @@ impl Supervisor {
 
     /// Handle a single IPC request and return the appropriate response
     pub(crate) async fn handle_ipc(&self, req: IpcRequest) -> Result<IpcResponse> {
+        let flush = flushes_state(&req);
         let rsp = match req {
             IpcRequest::Invalid { error } => {
                 warn!("Invalid IPC request: {error}");
@@ -150,9 +151,7 @@ impl Supervisor {
             }
             IpcRequest::SinkProgramStatus { id, token, status } => {
                 super::log_sink::deliver_program_status(&id, token, status).await;
-                // Progress can change often and nothing reads it back from disk
-                // right after: leave it to the periodic state flush.
-                return Ok(IpcResponse::Ok);
+                IpcResponse::Ok
             }
             IpcRequest::Clean => {
                 self.clean().await?;
@@ -228,7 +227,50 @@ impl Supervisor {
         };
         // Ensure state is flushed to disk before returning the response
         // so that CLI commands reading StateFile::get() see fresh data.
-        self.flush_state().await;
+        if flush {
+            self.flush_state().await;
+        }
         Ok(rsp)
+    }
+}
+
+/// Whether the response to `req` waits for the state file to be flushed.
+///
+/// Clients read the state file after a request that changes state, so those
+/// flush before answering. `Connect` does too: putting this supervisor's record
+/// back can schedule a rewrite of the file, which the client reads next. A
+/// request that only reads state, or reports a daemon's output or progress,
+/// has nothing of its own to write: there the flush would only queue behind
+/// every other client for the state lock and write changes made elsewhere,
+/// which the periodic flush persists anyway. Log sinks send a request per
+/// output line, so this matters most under load.
+fn flushes_state(req: &IpcRequest) -> bool {
+    match req {
+        IpcRequest::Connect
+        | IpcRequest::ConnectV2 { .. }
+        | IpcRequest::Stop { .. }
+        | IpcRequest::Run(_)
+        | IpcRequest::Enable { .. }
+        | IpcRequest::Disable { .. }
+        | IpcRequest::Shutdown
+        | IpcRequest::UpdateShellDir { .. }
+        | IpcRequest::Clean
+        | IpcRequest::CleanFiltered { .. }
+        | IpcRequest::ProjectEnter { .. }
+        | IpcRequest::ProjectLeave { .. }
+        | IpcRequest::ClaimDaemons { .. } => true,
+        IpcRequest::GetActiveDaemons
+        | IpcRequest::GetDaemons { .. }
+        | IpcRequest::GetDisabledDaemons
+        | IpcRequest::GetNotifications
+        | IpcRequest::GetProjectSessions
+        | IpcRequest::GetWebUrl
+        | IpcRequest::SyncMdns
+        | IpcRequest::ReloadConfig
+        | IpcRequest::SinkOutputLine { .. }
+        // Progress can change often and nothing reads it back from disk
+        // right after.
+        | IpcRequest::SinkProgramStatus { .. }
+        | IpcRequest::Invalid { .. } => false,
     }
 }

@@ -123,6 +123,10 @@ pub struct Supervisor {
     pub(crate) lan_monitor_task: Mutex<Option<JoinHandle<()>>>,
     /// Cancellation token for the background state flush task.
     pub(crate) flush_cancel: std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
+    /// The version of the state file last found to record this supervisor,
+    /// so [`Supervisor::restore_own_record`] can skip reading an unchanged
+    /// file. Only used under the `state_file` lock.
+    pub(crate) own_record_on_disk: std::sync::Mutex<Option<crate::state_file::FileStamp>>,
     /// Daemons that currently have a live monitoring task (child `wait()`
     /// monitor or adopted-orphan poll monitor), keyed to the PID being
     /// monitored plus a unique registration token. Lets orphan
@@ -641,6 +645,7 @@ impl Supervisor {
             mdns_publisher: Mutex::new(None),
             lan_monitor_task: Mutex::new(None),
             flush_cancel: std::sync::Mutex::new(None),
+            own_record_on_disk: std::sync::Mutex::new(None),
             monitored: std::sync::Mutex::new(HashMap::new()),
             sink_output: std::sync::Mutex::new(HashMap::new()),
             stop_locks: Mutex::new(HashMap::new()),

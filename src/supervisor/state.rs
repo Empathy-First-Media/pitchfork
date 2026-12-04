@@ -24,7 +24,7 @@ use crate::pitchfork_toml::Retry;
 use crate::pitchfork_toml::StopConfig;
 use crate::pitchfork_toml::WatchMode;
 use crate::procs::PROCS;
-use crate::state_file::DiskRecord;
+use crate::state_file::{DiskRecord, FileStamp};
 use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -292,14 +292,31 @@ impl Supervisor {
         };
         let own_pid = own.pid.unwrap_or_default();
         let path = state.path.clone();
+        // Every connecting client calls this. While the file is still the
+        // version last found to record this supervisor (no write since, by
+        // anyone, this supervisor's own flushes included), the record is
+        // there without reading and parsing the file again.
+        let verified = *self
+            .own_record_on_disk
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if verified.is_some() && verified == FileStamp::of_path(&path) {
+            return;
+        }
         // The state lock stays held across the file work, as it is for a
         // flush, so the two cannot interleave.
         let result = tokio::task::spawn_blocking(move || {
             crate::state_file::StateFile::restore_daemon_in_file(&path, &own)
         })
         .await;
+        // Only a file read and found to have the record is remembered, and
+        // only once it has stopped changing (see `FileStamp::is_settled`). A
+        // restored one is confirmed by a later call instead, from a read.
+        let mut verified = None;
         match result {
-            Ok(Ok(DiskRecord::Present)) => {}
+            Ok(Ok(DiskRecord::Present { stamp })) => {
+                verified = stamp.filter(FileStamp::is_settled);
+            }
             Ok(Ok(DiskRecord::Restored)) => {
                 // Not flushed yet (e.g. a client connecting right after
                 // startup): the record was simply written early.
@@ -325,6 +342,10 @@ impl Supervisor {
             Ok(Err(e)) => warn!("failed to restore the supervisor record in the state file: {e}"),
             Err(e) => warn!("failed to restore the supervisor record in the state file: {e}"),
         }
+        *self
+            .own_record_on_disk
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = verified;
     }
 
     /// Run options for starting `id` from its config, as `pitchfork start`

@@ -37,12 +37,79 @@ pub struct StateFile {
 /// What [`StateFile::restore_daemon_in_file`] found in the file on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DiskRecord {
-    /// The file already had the entry.
-    Present,
+    /// The file already had the entry. `stamp` is the version of the file
+    /// that had it, when the platform can tell versions apart.
+    Present { stamp: Option<FileStamp> },
     /// The entry was missing and has been put back.
     Restored,
     /// The file could not be parsed and was left untouched.
     Unparseable,
+}
+
+/// One version of a file on disk: which file the path names, its size, and
+/// when its content and metadata last changed.
+///
+/// A write to the state file gives it a new stamp. Pitchfork writes it by
+/// renaming a new file over it, which names a different inode (the new file
+/// is created while the old one is still linked); a write in place changes
+/// its modification and status-change times, and the status-change time
+/// cannot be set back from userspace. Two writes within one timestamp tick of
+/// a filesystem with coarse timestamps, or a later file reusing a freed inode
+/// in the same tick, could still match, so only a [settled](Self::is_settled)
+/// stamp is to be trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl FileStamp {
+    /// How long after its last change a stamp is trusted: longer than the
+    /// coarsest timestamp resolution in use (FAT's 2 s).
+    const SETTLE_SECS: i64 = 3;
+
+    /// The stamp of the file at `path` now, or `None` if it cannot be
+    /// examined.
+    pub(crate) fn of_path(path: &Path) -> Option<Self> {
+        Self::of(&std::fs::metadata(path).ok()?)
+    }
+
+    /// Whether the file last changed long enough ago that any later write
+    /// gets different times, as git trusts only index entries that are not
+    /// "racily clean".
+    pub(crate) fn is_settled(&self) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        self.mtime
+            .0
+            .max(self.ctime.0)
+            .saturating_add(Self::SETTLE_SECS)
+            < now
+    }
+
+    #[cfg(unix)]
+    fn of(metadata: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            len: metadata.len(),
+            mtime: (metadata.mtime(), metadata.mtime_nsec()),
+            ctime: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+
+    /// Without inode numbers in stable std, a replaced file cannot be told
+    /// apart reliably, so no versions are compared.
+    #[cfg(not(unix))]
+    fn of(_metadata: &std::fs::Metadata) -> Option<Self> {
+        None
+    }
 }
 
 /// A project session entry. The owning host PID and tracked directory live in
@@ -528,27 +595,33 @@ impl StateFile {
     /// is now. The check and the write happen under one lock, so a concurrent
     /// writer's update is not lost. Blocking; run it off the async workers.
     pub(crate) fn restore_daemon_in_file(path: &Path, daemon: &Daemon) -> Result<DiskRecord> {
+        use std::io::Read;
         let canonical_path = normalized_lock_path(path);
         let _lock = xx::fslock::get(&canonical_path, false)?;
+        let read_error = |source| FileError::ReadError {
+            path: path.to_path_buf(),
+            source,
+        };
         // A missing file (deleted since) just gets the entry back; any other
         // read failure must not be mistaken for an empty file, which would
         // replace the existing records.
-        let raw = match std::fs::read_to_string(path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(source) => {
-                return Err(FileError::ReadError {
-                    path: path.to_path_buf(),
-                    source,
-                }
-                .into());
+        let (raw, stamp) = match std::fs::File::open(path) {
+            Ok(mut file) => {
+                // Stamped before it is read: a change made while reading shows
+                // up as a later stamp, never as this one.
+                let stamp = file.metadata().ok().and_then(|m| FileStamp::of(&m));
+                let mut raw = String::new();
+                file.read_to_string(&mut raw).map_err(read_error)?;
+                (raw, stamp)
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), None),
+            Err(source) => return Err(read_error(source).into()),
         };
         let Ok(mut on_disk) = toml::from_str::<Self>(&raw) else {
             return Ok(DiskRecord::Unparseable);
         };
         if on_disk.daemons.get(&daemon.id).and_then(|d| d.pid) == daemon.pid {
-            return Ok(DiskRecord::Present);
+            return Ok(DiskRecord::Present { stamp });
         }
         on_disk.daemons.insert(daemon.id.clone(), daemon.clone());
         let raw = toml::to_string(&on_disk).map_err(|e| FileError::SerializeError {
@@ -948,5 +1021,58 @@ status = "stopped"
         );
         assert!(!state.project_sessions.contains_key("5678"));
         assert_eq!(state.iter_project_sessions().len(), 2);
+    }
+
+    /// The supervisor skips reading the state file while its stamp is the one
+    /// last found to record the supervisor, so every way the file can change
+    /// has to show up as a different stamp.
+    #[cfg(unix)]
+    #[test]
+    fn restore_daemon_in_file_stamps_the_version_it_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.toml");
+        let id = DaemonId::pitchfork();
+        let own = Daemon {
+            id: id.clone(),
+            pid: Some(4242),
+            ..Daemon::default()
+        };
+        let present = |path: &Path| match StateFile::restore_daemon_in_file(path, &own).unwrap() {
+            DiskRecord::Present { stamp: Some(stamp) } => stamp,
+            other => panic!("expected the record with a stamp, got {other:?}"),
+        };
+        let mut state = StateFile::new(path.clone());
+        state.insert_daemon(&id, own.clone());
+        state.write().unwrap();
+
+        let stamp = present(&path);
+        assert_eq!(FileStamp::of_path(&path), Some(stamp));
+        assert_eq!(present(&path), stamp);
+        // Just written: a write in the same timestamp tick could match it.
+        assert!(!stamp.is_settled());
+        let settled = FileStamp {
+            mtime: (stamp.mtime.0 - 60, 0),
+            ctime: (stamp.ctime.0 - 60, 0),
+            ..stamp
+        };
+        assert!(settled.is_settled());
+
+        // A flush, even of the same state, replaces the file.
+        state.force_next_write();
+        state.write().unwrap();
+        assert_ne!(FileStamp::of_path(&path), Some(stamp));
+        let stamp = present(&path);
+
+        // So does a write in place that drops the record.
+        std::fs::write(&path, "disabled = []\n").unwrap();
+        assert_ne!(FileStamp::of_path(&path), Some(stamp));
+        assert_eq!(
+            StateFile::restore_daemon_in_file(&path, &own).unwrap(),
+            DiskRecord::Restored
+        );
+
+        // A deleted file has no stamp to match.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(FileStamp::of_path(&path), None);
     }
 }
