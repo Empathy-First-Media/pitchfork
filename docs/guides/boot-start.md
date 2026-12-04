@@ -27,6 +27,13 @@ For HTTPS on the standard port, use
 [local proxy setup](/guides/port-management#hostname-resolution); the supervisor
 can remain unprivileged.
 
+On macOS, the launchd registration sets `ProcessType` to `Interactive`. Without
+it, launchd throttles the CPU and I/O of the supervisor and of every daemon it
+starts. Registrations made by older versions lack the key: `pitchfork boot status`
+reports them as out of date, and `pitchfork boot enable` adds it. Reload the
+service, or log in again, for the running supervisor to pick it up. A
+`ProcessType` you set on the plist yourself is kept when Pitchfork rewrites it.
+
 ## Keep a stable executable path
 
 By default, registrations use the running binary's resolved path. After a

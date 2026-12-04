@@ -37,6 +37,28 @@ fn stable_boot_plist_preserves_local_policy() {
             .as_string(),
         stable.to_str()
     );
+    eprintln!("{}", std::fs::read_to_string(&file).unwrap());
+    // launchd throttles the CPU and I/O of a job with no ProcessType, and of
+    // every daemon the supervisor spawns.
+    assert_eq!(
+        plist.as_dictionary().unwrap()["ProcessType"].as_string(),
+        Some("Interactive")
+    );
+    assert!(manager.is_current_level_up_to_date().unwrap());
+
+    // A registration from before ProcessType was written is out of date,
+    // and `enable` (refresh) adds it.
+    plist.as_dictionary_mut().unwrap().remove("ProcessType");
+    plist.to_file_xml(&file).unwrap();
+    assert!(!manager.is_current_level_up_to_date().unwrap());
+    manager.refresh().unwrap();
+    assert!(manager.is_current_level_up_to_date().unwrap());
+    let mut plist = plist::Value::from_file(&file).unwrap();
+    assert_eq!(
+        plist.as_dictionary().unwrap()["ProcessType"].as_string(),
+        Some("Interactive")
+    );
+
     let dict = plist.as_dictionary_mut().unwrap();
     dict.insert("KeepAlive".into(), plist::Value::Boolean(true));
     dict.insert("ExitTimeOut".into(), plist::Value::Integer(240.into()));

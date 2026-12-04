@@ -208,6 +208,18 @@ impl BootStatus {
             (false, false) => info!("Boot start is disabled"),
         }
 
+        // An entry from an older version may lack keys that `enable` now
+        // writes, such as the process type that keeps launchd from throttling
+        // the supervisor and its daemons. An error here (such as an invalid
+        // `settings.boot.executable`) must not make status unusable.
+        #[cfg(target_os = "macos")]
+        if current_enabled && matches!(boot_manager.is_current_level_up_to_date(), Ok(false)) {
+            warn!(
+                "The boot registration is out of date; run `pitchfork boot enable` \
+                (with the same privileges) to update it"
+            );
+        }
+
         if boot_manager.is_system_level_enabled()? {
             match boot_manager.system_invoking_user() {
                 Some(user) => info!(

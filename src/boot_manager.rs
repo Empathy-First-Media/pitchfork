@@ -97,11 +97,11 @@ mod imp {
         env::invoking_user_arg(argv?.into_iter().map(Into::into))
     }
 
-    /// Write the launchd registration, then add the crash-restart keys that
-    /// `auto-launcher` does not emit (the macOS counterpart of systemd's
-    /// `Restart=on-failure`).
+    /// Write the launchd registration, then add the keys that `auto-launcher`
+    /// does not emit: crash restart (the macOS counterpart of systemd's
+    /// `Restart=on-failure`) and an unthrottled `ProcessType`.
     fn write_registration(launcher: &AutoLaunch) -> Result<()> {
-        // `enable` writes the plist anew, so a restart policy the user set on
+        // `enable` writes the plist anew, so launchd policy the user set on
         // the registration is read first and put back afterwards.
         #[cfg(target_os = "macos")]
         let path = current_plist_path()?;
@@ -110,13 +110,13 @@ mod imp {
             Ok(previous) => Some(previous),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
-                warn!("cannot read the existing launchd plist to keep its restart policy: {e}");
+                warn!("cannot read the existing launchd plist to keep its launchd policy: {e}");
                 None
             }
         };
         launcher.enable().into_diagnostic()?;
         #[cfg(target_os = "macos")]
-        add_keep_alive(&path, previous.as_deref())?;
+        add_launchd_policy(&path, previous.as_deref())?;
         Ok(())
     }
 
@@ -132,16 +132,16 @@ mod imp {
     }
 
     #[cfg(target_os = "macos")]
-    fn add_keep_alive(path: &std::path::Path, previous: Option<&[u8]>) -> Result<()> {
+    fn add_launchd_policy(path: &std::path::Path, previous: Option<&[u8]>) -> Result<()> {
         let mut contents = std::fs::read(path).into_diagnostic()?;
         let mut changed = false;
         if let Some(restored) =
-            previous.and_then(|p| super::launchd_with_restart_policy_of(&contents, p))
+            previous.and_then(|p| super::launchd_with_local_policy_of(&contents, p))
         {
             contents = restored;
             changed = true;
         }
-        if let Some(updated) = super::launchd_with_keep_alive(&contents) {
+        if let Some(updated) = super::launchd_with_defaults(&contents) {
             contents = updated;
             changed = true;
         }
@@ -326,11 +326,12 @@ mod imp {
             if registered.as_deref() != Some(self.app_path.as_str()) {
                 return Ok(false);
             }
-            // Registrations written before crash-restart was added lack it.
+            // Registrations written before crash restart or the unthrottled
+            // process type were added lack them.
             #[cfg(target_os = "macos")]
             {
                 let plist = std::fs::read(current_plist_path()?).into_diagnostic()?;
-                if super::launchd_with_keep_alive(&plist).is_some() {
+                if super::launchd_with_defaults(&plist).is_some() {
                     return Ok(false);
                 }
             }
@@ -720,23 +721,32 @@ fn launchd_program_arguments(plist: &[u8]) -> Option<Vec<String>> {
         .collect()
 }
 
-/// The launchd keys that make up a registration's restart policy.
+/// The launchd keys whose value on an existing registration is local policy
+/// the user set on it: the restart policy and the process type.
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
-const LAUNCHD_RESTART_KEYS: [&str; 2] = ["KeepAlive", "ThrottleInterval"];
+const LAUNCHD_POLICY_KEYS: [&str; 3] = ["KeepAlive", "ThrottleInterval", "ProcessType"];
 
-/// `plist` with the restart policy (`KeepAlive`, `ThrottleInterval`) of
-/// `previous`, the registration it replaces, or `None` when `previous` has
-/// none to carry over (or either cannot be parsed). Rewriting a registration,
-/// as repairing a stale executable path does, must not drop a policy the user
-/// set on it.
+/// `ProcessType` of a pitchfork registration. launchd applies "light resource
+/// limits", throttling CPU and I/O, to a job with no `ProcessType` (or
+/// `Standard`), and every daemon the supervisor spawns inherits them. The
+/// supervisor runs programs the user asked for, such as dev servers, so it
+/// runs unthrottled like an app.
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
-fn launchd_with_restart_policy_of(plist: &[u8], previous: &[u8]) -> Option<Vec<u8>> {
+const LAUNCHD_PROCESS_TYPE: &str = "Interactive";
+
+/// `plist` with the launchd policy (`KeepAlive`, `ThrottleInterval`,
+/// `ProcessType`) of `previous`, the registration it replaces, or `None` when
+/// `previous` has none to carry over (or either cannot be parsed). Rewriting a
+/// registration, as repairing a stale executable path does, must not drop a
+/// policy the user set on it.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn launchd_with_local_policy_of(plist: &[u8], previous: &[u8]) -> Option<Vec<u8>> {
     let previous = plist::Value::from_reader(std::io::Cursor::new(previous)).ok()?;
     let previous = previous.as_dictionary()?;
     let mut value = plist::Value::from_reader(std::io::Cursor::new(plist)).ok()?;
     let dict = value.as_dictionary_mut()?;
     let mut changed = false;
-    for key in LAUNCHD_RESTART_KEYS {
+    for key in LAUNCHD_POLICY_KEYS {
         if let Some(policy) = previous.get(key)
             && dict.get(key) != Some(policy)
         {
@@ -752,28 +762,42 @@ fn launchd_with_restart_policy_of(plist: &[u8], previous: &[u8]) -> Option<Vec<u
     Some(out)
 }
 
-/// `plist` with launchd's crash-restart keys added, or `None` when it already
-/// has a `KeepAlive` (or cannot be parsed). `SuccessfulExit = false` restarts
-/// the supervisor after a crash or SIGKILL but not after a clean exit, so
-/// `pitchfork supervisor stop` and `launchctl bootout` still stay stopped. The
-/// 10s throttle matches the systemd unit's `RestartSec=10`.
+/// `plist` with the keys pitchfork adds to what `auto-launcher` writes, or
+/// `None` when it already has them all (or cannot be parsed).
 ///
-/// Only a plist with no `KeepAlive` at all gets them: one written before
-/// crash-restart was added. A `KeepAlive` of any other value, like a
-/// `ThrottleInterval` already there, is local launchd policy the user set on
-/// the registration, and is kept.
+/// - Crash restart: `KeepAlive` with `SuccessfulExit = false` restarts the
+///   supervisor after a crash or SIGKILL but not after a clean exit, so
+///   `pitchfork supervisor stop` and `launchctl bootout` still stay stopped.
+///   The 10s `ThrottleInterval` matches the systemd unit's `RestartSec=10`.
+/// - [`LAUNCHD_PROCESS_TYPE`], so launchd does not throttle the supervisor
+///   and its daemons.
+///
+/// Only a missing key is added: one written before the key was added. A
+/// `KeepAlive`, `ThrottleInterval` or `ProcessType` already there, of any
+/// value, is local launchd policy the user set on the registration, and is kept.
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
-fn launchd_with_keep_alive(plist: &[u8]) -> Option<Vec<u8>> {
+fn launchd_with_defaults(plist: &[u8]) -> Option<Vec<u8>> {
     let mut value = plist::Value::from_reader(std::io::Cursor::new(plist)).ok()?;
     let dict = value.as_dictionary_mut()?;
-    if dict.contains_key("KeepAlive") {
-        return None;
+    let mut changed = false;
+    if !dict.contains_key("KeepAlive") {
+        let mut keep_alive = plist::Dictionary::new();
+        keep_alive.insert("SuccessfulExit".into(), plist::Value::Boolean(false));
+        dict.insert("KeepAlive".into(), plist::Value::Dictionary(keep_alive));
+        if !dict.contains_key("ThrottleInterval") {
+            dict.insert("ThrottleInterval".into(), plist::Value::Integer(10.into()));
+        }
+        changed = true;
     }
-    let mut keep_alive = plist::Dictionary::new();
-    keep_alive.insert("SuccessfulExit".into(), plist::Value::Boolean(false));
-    dict.insert("KeepAlive".into(), plist::Value::Dictionary(keep_alive));
-    if !dict.contains_key("ThrottleInterval") {
-        dict.insert("ThrottleInterval".into(), plist::Value::Integer(10.into()));
+    if !dict.contains_key("ProcessType") {
+        dict.insert(
+            "ProcessType".into(),
+            plist::Value::String(LAUNCHD_PROCESS_TYPE.into()),
+        );
+        changed = true;
+    }
+    if !changed {
+        return None;
     }
     let mut out = Vec::new();
     plist::to_writer_xml(&mut out, &value).ok()?;
@@ -784,7 +808,7 @@ fn launchd_with_keep_alive(plist: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::imp::service_args;
     use super::{
-        launchd_program_arguments, launchd_with_keep_alive, launchd_with_restart_policy_of,
+        launchd_program_arguments, launchd_with_defaults, launchd_with_local_policy_of,
         systemd_exec_start,
     };
     use crate::env::invoking_user_arg;
@@ -861,7 +885,7 @@ mod tests {
     }
 
     #[test]
-    fn launchd_plist_gains_crash_restart_keys_once() {
+    fn launchd_plist_gains_default_keys_once() {
         let plist = br#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <dict>
@@ -870,7 +894,7 @@ mod tests {
     <key>RunAtLoad</key><true/>
 </dict>
 </plist>"#;
-        let updated = launchd_with_keep_alive(plist).unwrap();
+        let updated = launchd_with_defaults(plist).unwrap();
         let value = plist::Value::from_reader(std::io::Cursor::new(&updated)).unwrap();
         let dict = value.as_dictionary().unwrap();
         let keep_alive = dict.get("KeepAlive").unwrap().as_dictionary().unwrap();
@@ -882,16 +906,42 @@ mod tests {
             dict.get("ThrottleInterval").unwrap().as_signed_integer(),
             Some(10)
         );
+        assert_eq!(
+            dict.get("ProcessType").unwrap().as_string(),
+            Some("Interactive")
+        );
         assert_eq!(dict.get("RunAtLoad").unwrap().as_boolean(), Some(true));
         assert_eq!(launchd_program_arguments(&updated).unwrap().len(), 2);
-        assert_eq!(launchd_with_keep_alive(&updated), None);
-        assert_eq!(launchd_with_keep_alive(b"not a plist"), None);
+        assert_eq!(launchd_with_defaults(&updated), None);
+        assert_eq!(launchd_with_defaults(b"not a plist"), None);
+    }
+
+    /// A registration written with crash restart but before the process type
+    /// was added runs throttled by launchd, so it is out of date and gains
+    /// `ProcessType` alone.
+    #[test]
+    fn launchd_plist_without_process_type_gains_it() {
+        let plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>pitchfork</string>
+    <key>ProgramArguments</key><array><string>/bin/pitchfork</string><string>supervisor</string></array>
+    <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+    <key>ThrottleInterval</key><integer>10</integer>
+</dict>
+</plist>"#;
+        let updated = launchd_with_defaults(plist).unwrap();
+        let value = plist::Value::from_reader(std::io::Cursor::new(&updated)).unwrap();
+        let before = plist::Value::from_reader(std::io::Cursor::new(&plist[..])).unwrap();
+        let mut expected = before.as_dictionary().unwrap().clone();
+        expected.insert("ProcessType".into(), "Interactive".into());
+        assert_eq!(value.as_dictionary().unwrap(), &expected);
     }
 
     /// A rewritten registration, as `auto-launcher` writes it, takes back
-    /// the restart policy of the one it replaces, and then needs no default.
+    /// the launchd policy of the one it replaces, and then needs no default.
     #[test]
-    fn launchd_rewrite_keeps_the_previous_restart_policy() {
+    fn launchd_rewrite_keeps_the_previous_local_policy() {
         let rewritten = br#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <dict>
@@ -906,9 +956,10 @@ mod tests {
     <key>ProgramArguments</key><array><string>/old/pitchfork</string></array>
     <key>KeepAlive</key><true/>
     <key>ThrottleInterval</key><integer>30</integer>
+    <key>ProcessType</key><string>Background</string>
 </dict>
 </plist>"#;
-        let restored = launchd_with_restart_policy_of(rewritten, previous).unwrap();
+        let restored = launchd_with_local_policy_of(rewritten, previous).unwrap();
         let value = plist::Value::from_reader(std::io::Cursor::new(&restored)).unwrap();
         let dict = value.as_dictionary().unwrap();
         assert_eq!(dict.get("KeepAlive").unwrap().as_boolean(), Some(true));
@@ -917,26 +968,30 @@ mod tests {
             Some(30)
         );
         assert_eq!(
+            dict.get("ProcessType").unwrap().as_string(),
+            Some("Background")
+        );
+        assert_eq!(
             launchd_program_arguments(&restored).unwrap(),
             vec!["/new/pitchfork".to_string()]
         );
-        assert_eq!(launchd_with_keep_alive(&restored), None);
+        assert_eq!(launchd_with_defaults(&restored), None);
 
         // A previous registration with no policy leaves the defaults to come.
         let no_policy = br#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict><key>Label</key><string>pitchfork</string></dict></plist>"#;
-        assert_eq!(launchd_with_restart_policy_of(rewritten, no_policy), None);
+        assert_eq!(launchd_with_local_policy_of(rewritten, no_policy), None);
         assert_eq!(
-            launchd_with_restart_policy_of(rewritten, b"not a plist"),
+            launchd_with_local_policy_of(rewritten, b"not a plist"),
             None
         );
-        assert!(launchd_with_keep_alive(rewritten).is_some());
+        assert!(launchd_with_defaults(rewritten).is_some());
     }
 
-    /// A `KeepAlive` the user set on the registration is their launchd
-    /// policy, not a registration from before crash-restart was added.
+    /// A `KeepAlive` or `ProcessType` the user set on the registration is
+    /// their launchd policy, not a registration from before the key was added.
     #[test]
-    fn launchd_plist_keeps_a_local_keep_alive_policy() {
+    fn launchd_plist_keeps_a_local_policy() {
         let plist = br#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
 <dict>
@@ -944,9 +999,10 @@ mod tests {
     <key>ProgramArguments</key><array><string>/bin/pitchfork</string><string>supervisor</string></array>
     <key>KeepAlive</key><true/>
     <key>ExitTimeOut</key><integer>240</integer>
+    <key>ProcessType</key><string>Standard</string>
 </dict>
 </plist>"#;
-        assert_eq!(launchd_with_keep_alive(plist), None);
+        assert_eq!(launchd_with_defaults(plist), None);
 
         // Without a KeepAlive, a ThrottleInterval already there is kept too.
         let plist = br#"<?xml version="1.0" encoding="UTF-8"?>
@@ -956,7 +1012,7 @@ mod tests {
     <key>ThrottleInterval</key><integer>30</integer>
 </dict>
 </plist>"#;
-        let updated = launchd_with_keep_alive(plist).unwrap();
+        let updated = launchd_with_defaults(plist).unwrap();
         let value = plist::Value::from_reader(std::io::Cursor::new(&updated)).unwrap();
         let dict = value.as_dictionary().unwrap();
         assert!(dict.get("KeepAlive").unwrap().as_dictionary().is_some());
